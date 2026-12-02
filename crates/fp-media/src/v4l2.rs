@@ -1254,8 +1254,18 @@ mod linux {
             }
             let layout = self.layout(&f)?;
             let min = self.min_capture_buffers();
+            // Experiment: FRAMEPLAYER_V4L2_CAPBUFS=N asks for N capture
+            // buffers (never fewer than the driver's minimum).
+            let wanted = std::env::var("FRAMEPLAYER_V4L2_CAPBUFS")
+                .ok()
+                .and_then(|n| n.parse::<u32>().ok())
+                .unwrap_or(CAPTURE_BUFFERS);
+            log::info!(
+                "V4L2 capture buffers: driver minimum {min}, asking for {}",
+                wanted.max(min)
+            );
             let mut r = RequestBuffers {
-                count: CAPTURE_BUFFERS.max(min),
+                count: wanted.max(min),
                 type_: BUF_TYPE_CAPTURE_MPLANE,
                 memory: MEMORY_MMAP,
                 ..Default::default()
@@ -1472,7 +1482,7 @@ mod linux {
                 f.data[1] = dst.add(y_len);
                 f.linesize[0] = l.stride as i32;
                 f.linesize[1] = l.stride as i32;
-                f.format = if self.ten_bit {
+                f.format = if self.capture_format() == P010 {
                     ff::AV_PIX_FMT_P010LE
                 } else {
                     ff::AV_PIX_FMT_NV12
