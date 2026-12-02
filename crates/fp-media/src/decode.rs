@@ -487,26 +487,28 @@ impl Decoder {
 
     /// Replaces a failed native decoder with the next candidates (FFmpeg's
     /// V4L2 wrapper, then software), replaying startup packets into it.
+    /// A stream the driver refused to start gets the native decoder once
+    /// more first, with the picture buffer it declares lowered (see
+    /// [`crate::hevc_sps`]).
     #[cfg(target_os = "linux")]
     fn fall_back(&mut self, why: &Error) -> Result<()> {
         let Some(mut native) = self.native.take() else {
             return Ok(());
         };
-        log::warn!(
-            "{}: {why}; falling back to FFmpeg decoding{}",
-            self.name,
-            if native.startup.is_some() {
-                ""
-            } else {
-                " (resumes at the next keyframe)"
-            }
-        );
-        let startup = native.startup.take().unwrap_or_default();
+        let from_start = native.startup.is_some();
+        // What the failed decoder took, then what was still to be replayed.
+        let mut startup: std::collections::VecDeque<Packet> =
+            native.startup.take().unwrap_or_default().into();
+        startup.append(&mut self.replay);
         let hw = native.hw;
+        let refused = native.dec.start_refused();
+        let retry = native.dec.can_retry_capped();
+        let interrupt = native.dec.interrupt_flag();
         // Close the failed device session before opening the next decoder:
         // FFmpeg's V4L2 wrapper needs a session of its own, and the driver
         // refuses one more while Steam holds others, so it went to software.
-        // SAFETY: copies the parameters into a fresh allocation, freed below.
+        // SAFETY: copies the parameters into a fresh allocation, handed to
+        // the retried decoder or freed below.
         let mut par = unsafe { ff::avcodec_parameters_alloc() };
         if par.is_null() || unsafe { ff::avcodec_parameters_copy(par, native.par) } < 0 {
             // SAFETY: null-safe free of our own allocation.
@@ -514,6 +516,41 @@ impl Decoder {
             return Err(Error::Unsupported("codec parameters copy".into()));
         }
         drop(native);
+        if retry {
+            match crate::v4l2::V4l2Decoder::open_capped(par, self.time_base) {
+                Ok(mut dec) => {
+                    log::warn!(
+                        "{}: {why}; trying again with a smaller declared picture buffer",
+                        self.name
+                    );
+                    if let Some(flag) = interrupt {
+                        dec.set_interrupt(flag);
+                    }
+                    self.native = Some(Box::new(Native {
+                        dec,
+                        par,
+                        hw,
+                        startup: from_start.then(Vec::new),
+                    }));
+                    self.replay = startup;
+                    return Ok(());
+                }
+                Err(e) => log::info!("decoder unavailable: {e}"),
+            }
+        }
+        log::warn!(
+            "{}: {why}; falling back to FFmpeg decoding{}",
+            self.name,
+            if from_start {
+                ""
+            } else {
+                " (resumes at the next keyframe)"
+            }
+        );
+        // A stream the driver refused to start is refused through FFmpeg's
+        // V4L2 wrapper too, which then only reports errors and never a
+        // picture: software for those.
+        let hw = if refused { HwDecode::Off } else { hw };
         let next = Self::open_with(par, self.time_base, hw, false);
         // SAFETY: our copy; open_with copied what it needs.
         unsafe { ff::avcodec_parameters_free(&mut par) };
@@ -522,34 +559,51 @@ impl Decoder {
         self.name = std::mem::take(&mut next.name);
         self.hardware = next.hardware;
         self.hardware_error = (!next.hardware).then(|| why.to_string());
-        self.replay = startup.into();
+        self.replay = startup;
         log::info!("now decoding with {}", self.name);
         Ok(())
+    }
+
+    /// Sends a packet to the native decoder, keeping a reference to it while
+    /// the decoder is still starting up.
+    #[cfg(target_os = "linux")]
+    fn send_native(n: &mut Native, pkt: *const ff::AVPacket) -> Result<bool> {
+        let accepted = n.dec.send(pkt)?;
+        if accepted
+            && !pkt.is_null()
+            && let Some(s) = n.startup.as_mut()
+        {
+            if s.len() < STARTUP_PACKETS {
+                let copy = Packet::new();
+                // SAFETY: adds a reference to the caller's packet.
+                if unsafe { ff::av_packet_ref(copy.as_ptr(), pkt) } >= 0 {
+                    s.push(copy);
+                }
+            } else {
+                n.startup = None;
+            }
+        }
+        Ok(accepted)
     }
 
     /// Sends a packet (or end of stream when `pkt` is null). Returns false if
     /// the decoder is full and frames must be received first.
     pub(crate) fn send(&mut self, pkt: *const ff::AVPacket) -> Result<bool> {
         #[cfg(target_os = "linux")]
-        if let Some(n) = self.native.as_mut() {
-            match n.dec.send(pkt) {
-                Ok(accepted) => {
-                    if accepted
-                        && !pkt.is_null()
-                        && let Some(s) = n.startup.as_mut()
-                    {
-                        if s.len() < STARTUP_PACKETS {
-                            let copy = Packet::new();
-                            // SAFETY: adds a reference to the caller's packet.
-                            if unsafe { ff::av_packet_ref(copy.as_ptr(), pkt) } >= 0 {
-                                s.push(copy);
-                            }
-                        } else {
-                            n.startup = None;
-                        }
-                    }
-                    return Ok(accepted);
+        while let Some(n) = self.native.as_mut() {
+            // A retried native decoder first takes what the refused one had.
+            let sent = match self.replay.front() {
+                Some(p) => Self::send_native(n, p.as_ptr()).map(|accepted| (accepted, true)),
+                None => Self::send_native(n, pkt).map(|accepted| (accepted, false)),
+            };
+            match sent {
+                Ok((true, true)) => {
+                    self.replay.pop_front();
                 }
+                Ok((accepted, false)) => return Ok(accepted),
+                // Full while replaying: receive frames, then send again.
+                Ok((false, true)) => return Ok(false),
+                // To the next decoder, native once more or FFmpeg's.
                 Err(e) => self.fall_back(&e)?,
             }
         }
@@ -633,6 +687,7 @@ impl Decoder {
             if n.startup.is_some() {
                 n.startup = Some(Vec::new());
             }
+            self.replay.clear();
             return;
         }
         self.replay.clear();
