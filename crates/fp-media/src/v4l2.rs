@@ -48,6 +48,9 @@ pub(crate) const MIN_DECLARED_HEIGHT: u32 = 512;
 pub(crate) enum Codec {
     H264,
     Hevc,
+    /// Experiment (`FRAMEPLAYER_V4L2_AV1=1`): the iris driver in SteamOS
+    /// 0.5.11 lists AV1; the one before had none.
+    Av1,
 }
 
 impl Codec {
@@ -55,6 +58,11 @@ impl Codec {
         match id {
             fp_ffmpeg_sys::AV_CODEC_ID_H264 => Some(Codec::H264),
             fp_ffmpeg_sys::AV_CODEC_ID_HEVC => Some(Codec::Hevc),
+            fp_ffmpeg_sys::AV_CODEC_ID_AV1
+                if std::env::var("FRAMEPLAYER_V4L2_AV1").as_deref() == Ok("1") =>
+            {
+                Some(Codec::Av1)
+            }
             _ => None,
         }
     }
@@ -63,15 +71,18 @@ impl Codec {
         match self {
             Codec::H264 => fourcc(b"H264"),
             Codec::Hevc => fourcc(b"HEVC"),
+            Codec::Av1 => fourcc(b"AV01"),
         }
     }
 
     /// The bitstream filter turning MP4/MKV length-prefixed NAL units into
-    /// the Annex B byte stream V4L2 decoders take.
-    pub(crate) fn annexb_filter(self) -> &'static std::ffi::CStr {
+    /// the Annex B byte stream V4L2 decoders take. AV1 has none: its packets
+    /// are OBUs already, and only get their temporal delimiter back.
+    pub(crate) fn annexb_filter(self) -> Option<&'static std::ffi::CStr> {
         match self {
-            Codec::H264 => c"h264_mp4toannexb",
-            Codec::Hevc => c"hevc_mp4toannexb",
+            Codec::H264 => Some(c"h264_mp4toannexb"),
+            Codec::Hevc => Some(c"hevc_mp4toannexb"),
+            Codec::Av1 => None,
         }
     }
 
@@ -84,7 +95,7 @@ impl Codec {
     /// 10-bit stream, whose buffers differ from 8-bit ones.
     pub(crate) fn primer(self, ten_bit: bool) -> Option<(&'static [u8], (u32, u32))> {
         match self {
-            Codec::H264 => None,
+            Codec::H264 | Codec::Av1 => None,
             Codec::Hevc if ten_bit => Some((
                 include_bytes!("../assets/primer_8192x4080_10bit.hevc"),
                 (8192, 4080),
@@ -587,6 +598,31 @@ mod linux {
         Error::Unsupported(format!("V4L2 {what}: {e}"))
     }
 
+    /// An AV1 temporal unit as a decoder takes it: MP4 and MKV drop the
+    /// temporal delimiter OBU each one starts with (type 2, with an empty
+    /// size field: `0x12 0x00`).
+    fn with_temporal_delimiter(pkt: &Packet) -> Result<Packet> {
+        const DELIMITER: [u8; 2] = [0x12, 0x00];
+        let out = Packet::new();
+        // SAFETY: pkt holds `size` bytes at `data`; the new packet is
+        // allocated for those plus the delimiter before anything is copied.
+        unsafe {
+            let (data, size) = ((*pkt.as_ptr()).data, (*pkt.as_ptr()).size as usize);
+            if std::slice::from_raw_parts(data, size).starts_with(&DELIMITER) {
+                crate::check(ff::av_packet_ref(out.as_ptr(), pkt.as_ptr()), "packet ref")?;
+                return Ok(out);
+            }
+            crate::check(
+                ff::av_new_packet(out.as_ptr(), (size + DELIMITER.len()) as i32),
+                "packet alloc",
+            )?;
+            let dst = (*out.as_ptr()).data;
+            std::ptr::copy_nonoverlapping(DELIMITER.as_ptr(), dst, DELIMITER.len());
+            std::ptr::copy_nonoverlapping(data, dst.add(DELIMITER.len()), size);
+        }
+        Ok(out)
+    }
+
     fn fourcc_str(f: u32) -> String {
         f.to_le_bytes().iter().map(|&b| b as char).collect()
     }
@@ -903,13 +939,17 @@ mod linux {
         ) -> Result<()> {
             // SAFETY: standard bitstream filter setup on our own context.
             unsafe {
-                let f = ff::av_bsf_get_by_name(self.codec.annexb_filter().as_ptr());
-                if f.is_null() {
-                    return Err(Error::Unsupported(
-                        "Annex B bitstream filter missing".into(),
-                    ));
+                if let Some(name) = self.codec.annexb_filter() {
+                    let f = ff::av_bsf_get_by_name(name.as_ptr());
+                    if f.is_null() {
+                        return Err(Error::Unsupported(
+                            "Annex B bitstream filter missing".into(),
+                        ));
+                    }
+                    crate::check(ff::av_bsf_alloc(f, &mut self.bsf), "bsf alloc")?;
+                } else {
+                    crate::check(ff::av_bsf_get_null_filter(&mut self.bsf), "bsf alloc")?;
                 }
-                crate::check(ff::av_bsf_alloc(f, &mut self.bsf), "bsf alloc")?;
                 crate::check(
                     ff::avcodec_parameters_copy((*self.bsf).par_in, par),
                     "bsf parameters",
@@ -1094,6 +1134,11 @@ mod linux {
                     // V4L2 would read an empty OUTPUT buffer as a full one.
                     continue;
                 }
+                let out = if self.codec == Codec::Av1 {
+                    with_temporal_delimiter(&out)?
+                } else {
+                    out
+                };
                 let pts = if pts == ff::AV_NOPTS_VALUE { dts } else { pts };
                 if self.arm_floor {
                     self.arm_floor = false;
