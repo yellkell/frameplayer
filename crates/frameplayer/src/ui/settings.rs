@@ -723,6 +723,11 @@ fn remote(ui: &mut egui::Ui, v: &mut View) {
 fn wifi_upload(ui: &mut egui::Ui, v: &mut View) {
     heading(ui, "Wi-Fi upload");
     let mut on = v.services.upload.is_some();
+    let drive = if cfg!(target_os = "android") {
+        None
+    } else {
+        crate::services::removable_mounts().into_iter().next()
+    };
     widgets::rows(ui, |r| {
         if r.switch(
             "Send videos from a computer or phone",
@@ -730,6 +735,18 @@ fn wifi_upload(ui: &mut egui::Ui, v: &mut View) {
             &mut on,
         ) {
             v.actions.push(Action::SetUpload(on));
+        }
+        if let Some(drive) = &drive {
+            let desc = format!("Into {}", drive.join("Videos").display());
+            if r.switch(
+                "Save on the microSD card or USB drive",
+                Some(desc.as_str()),
+                &mut v.settings.upload_to_drive,
+            ) && on
+            {
+                // Restart the page so it saves in the new place.
+                v.actions.push(Action::SetUpload(true));
+            }
         }
     });
     if let Some(e) = &v.services.upload_error {

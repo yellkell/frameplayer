@@ -39,6 +39,8 @@ pub struct Settings {
     pub library_folders: Vec<PathBuf>,
     /// Also index microSD cards and USB drives when they are mounted.
     pub index_removable: bool,
+    /// Save Wi-Fi uploads on a microSD card or USB drive while one is in.
+    pub upload_to_drive: bool,
     /// Use the V4L2 hardware decoder when available.
     pub hardware_decoding: bool,
     /// ALSA device ("default" routes to PipeWire on SteamOS).
@@ -108,6 +110,7 @@ impl Default for Settings {
         Settings {
             library_folders,
             index_removable: true,
+            upload_to_drive: false,
             hardware_decoding: true,
             audio_device: "default".into(),
             volume: 1.0,

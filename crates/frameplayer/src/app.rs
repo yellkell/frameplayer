@@ -397,7 +397,7 @@ impl App {
         if !on {
             return;
         }
-        let Some(dir) = crate::services::upload_folder() else {
+        let Some(dir) = crate::services::upload_folder(self.settings.upload_to_drive) else {
             self.services.upload_error = Some("No folder to save uploads in.".into());
             return;
         };
@@ -406,11 +406,17 @@ impl App {
         match fp_remote::upload::UploadServer::start(bind, dir.clone()) {
             Ok(up) => {
                 self.services.upload = Some(up);
-                if !self
-                    .settings
-                    .library_folders
-                    .iter()
-                    .any(|f| dir.starts_with(f))
+                // A drive's videos are indexed with the drive.
+                let on_drive = self.settings.index_removable
+                    && crate::services::removable_mounts()
+                        .iter()
+                        .any(|m| dir.starts_with(m));
+                if !on_drive
+                    && !self
+                        .settings
+                        .library_folders
+                        .iter()
+                        .any(|f| dir.starts_with(f))
                 {
                     self.settings.library_folders.push(dir);
                 }

@@ -278,14 +278,17 @@ pub fn mount_drive(drive: &UnmountedDrive) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("unexpected udisksctl output: {}", text.trim()))
 }
 
-/// Where Wi-Fi uploads are saved: the Quest's Movies, else ~/Videos.
-pub fn upload_folder() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    Some(home.join(if cfg!(target_os = "android") {
-        "Movies"
-    } else {
-        "Videos"
-    }))
+/// Where Wi-Fi uploads are saved: the Quest's Movies; on the Frame, a
+/// Videos folder on the first microSD card or USB drive when `to_drive` and
+/// one is in, else ~/Videos.
+pub fn upload_folder(to_drive: bool) -> Option<PathBuf> {
+    if cfg!(target_os = "android") {
+        return std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Movies"));
+    }
+    if to_drive && let Some(drive) = removable_mounts().into_iter().next() {
+        return Some(drive.join("Videos"));
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Videos"))
 }
 
 /// Video folders worth offering for the library that are not in it yet
