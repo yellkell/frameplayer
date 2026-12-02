@@ -4,6 +4,9 @@ FramePlayer plays flat, 180°, 360°, fisheye and YouTube-style (EAC) videos,
 2D or 3D, on the Steam Frame, from the headset, a microSD card, a USB drive
 or your network.
 
+In a hurry? The [how-to page](HOW-TO.md) covers updating, sending videos
+over Wi-Fi and converting 10-bit videos, with pictures.
+
 ## Install
 
 You need a Steam Frame with **Developer Mode** on, paired once with your PC

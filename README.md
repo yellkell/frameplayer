@@ -25,7 +25,9 @@ harness; it has not yet run on Steam Frame hardware.
 - Signed self-updates; install via Frame Control/FrameDrop or
   `frameplayer-install`
 
-Guides: [user guide](docs/USER-GUIDE.md), [development](docs/DEVELOPMENT.md).
+Guides: [how-to](docs/HOW-TO.md) (update, send videos over Wi-Fi, convert
+10-bit videos), [user guide](docs/USER-GUIDE.md),
+[development](docs/DEVELOPMENT.md).
 
 `frame-probe` (Milestone 0) answers the remaining platform questions in one
 run on a headset (`tools/frame-probe.sh --build`); results go in
