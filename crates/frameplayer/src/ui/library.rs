@@ -618,13 +618,15 @@ fn home(ui: &mut egui::Ui, v: &mut View) {
                  DLNA, SMB and WebDAV servers on your network."
                     .to_string()
             } else if folders.is_empty() {
-                "Copy videos to the Frame with FrameDrop or a USB drive, or stream them from \
-                 XBVR, Stash, DLNA, SMB and WebDAV servers."
+                "Send videos from your computer or phone over Wi-Fi, copy them to the Frame \
+                 with FrameDrop or a USB drive, or stream them from XBVR, Stash, DLNA, SMB \
+                 and WebDAV servers."
                     .to_string()
             } else {
                 format!(
-                    "Videos in {} are added automatically. Copy some over with FrameDrop or a \
-                     USB drive, or stream from a server on your network.",
+                    "Videos in {} are added automatically. Send some from your computer or \
+                     phone over Wi-Fi, copy them with FrameDrop or a USB drive, or stream \
+                     from a server on your network.",
                     folders.join(", ")
                 )
             };
@@ -634,35 +636,28 @@ fn home(ui: &mut egui::Ui, v: &mut View) {
                 "Your library is empty",
                 &body,
                 |ui| {
-                    // On a Quest, Wi-Fi upload is the easy way in: lead with it.
-                    let quest = cfg!(target_os = "android");
-                    if quest {
-                        ui.horizontal(|ui| {
-                            ui.add_space((ui.available_width() - 420.0).max(0.0) / 2.0);
-                            if widgets::button(
-                                ui,
-                                Some(icons::WIFI_HIGH),
-                                "Send videos from your computer or phone",
-                                Kind::Primary,
-                            )
-                            .clicked()
-                            {
-                                open_wifi_upload(v);
-                            }
-                        });
-                        ui.add_space(8.0);
-                    }
+                    // Wi-Fi upload is the easy way in: lead with it.
+                    ui.horizontal(|ui| {
+                        ui.add_space((ui.available_width() - 420.0).max(0.0) / 2.0);
+                        if widgets::button(
+                            ui,
+                            Some(icons::WIFI_HIGH),
+                            "Send videos from your computer or phone",
+                            Kind::Primary,
+                        )
+                        .clicked()
+                        {
+                            open_wifi_upload(v);
+                        }
+                    });
+                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.add_space((ui.available_width() - 400.0).max(0.0) / 2.0);
                         if widgets::button(
                             ui,
                             Some(icons::ARROWS_CLOCKWISE),
                             "Scan now",
-                            if quest {
-                                Kind::Secondary
-                            } else {
-                                Kind::Primary
-                            },
+                            Kind::Secondary,
                         )
                         .clicked()
                         {
@@ -809,19 +804,17 @@ fn library(ui: &mut egui::Ui, v: &mut View) {
                 .font(theme::font(Weight::Medium, 15.0))
                 .color(theme::TEXT_3),
             );
-            if cfg!(target_os = "android") {
-                ui.add_space(12.0);
-                if widgets::button_sized(
-                    ui,
-                    Some(icons::WIFI_HIGH),
-                    "Send from computer or phone",
-                    Kind::Secondary,
-                    38.0,
-                )
-                .clicked()
-                {
-                    open_wifi_upload(v);
-                }
+            ui.add_space(12.0);
+            if widgets::button_sized(
+                ui,
+                Some(icons::WIFI_HIGH),
+                "Send from computer or phone",
+                Kind::Secondary,
+                38.0,
+            )
+            .clicked()
+            {
+                open_wifi_upload(v);
             }
         });
     });

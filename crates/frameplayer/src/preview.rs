@@ -23,6 +23,7 @@
 //! | `screen NAME [TAB]` | show a browser screen (`home`, `library`, `sources`, `settings` and its tab) |
 //! | `adjust [TAB]` | open the adjustments panel (at tab TAB) |
 //! | `chroma` | turn chroma key on for the open video |
+//! | `upload [on/off]` | switch Wi-Fi upload (Settings > Library) |
 //! | `panel PANEL NAME` | save a panel's image flat, pixel for pixel, as OUT_DIR/NAME.png |
 
 use crate::app::{App, FrameInput};
@@ -243,6 +244,11 @@ impl Sim {
                         other => return Err(format!("no settings tab {other:?}").into()),
                     };
                 }
+                self.app.repaint_all();
+                self.run_frames(3)?;
+            }
+            Some("upload") => {
+                self.app.set_upload(parts.get(1) != Some(&"off"));
                 self.app.repaint_all();
                 self.run_frames(3)?;
             }

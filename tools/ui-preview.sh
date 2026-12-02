@@ -82,6 +82,9 @@ screen settings controller-stick
 panel main settings-controller-stick
 screen settings library
 panel main settings-library
+upload on
+panel main settings-library-upload
+upload off
 screen settings haptics
 panel main settings-haptics
 screen settings remote

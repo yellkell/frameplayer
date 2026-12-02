@@ -332,9 +332,7 @@ fn passthrough(ui: &mut egui::Ui, v: &mut View) {
 }
 
 fn library(ui: &mut egui::Ui, v: &mut View) {
-    if cfg!(target_os = "android") {
-        wifi_upload(ui, v);
-    }
+    wifi_upload(ui, v);
     heading(ui, "Folders on this device");
     let mut remove = None;
     widgets::rows(ui, |r| {
@@ -719,8 +717,9 @@ fn remote(ui: &mut egui::Ui, v: &mut View) {
     }
 }
 
-/// Sending videos from a computer's browser (the Quest has no FrameDrop,
-/// and copying over USB needs a prompt answered inside the headset).
+/// Sending videos from a computer's or phone's browser: no app to install
+/// (on a Quest, copying over USB also needs a prompt answered inside the
+/// headset).
 fn wifi_upload(ui: &mut egui::Ui, v: &mut View) {
     heading(ui, "Wi-Fi upload");
     let mut on = v.services.upload.is_some();
