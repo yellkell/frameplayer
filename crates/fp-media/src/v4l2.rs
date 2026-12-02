@@ -911,6 +911,19 @@ mod linux {
                     .map_err(|e| err("subscribe event", e))?;
             }
             dec.setup_output()?;
+            // Experiment: FRAMEPLAYER_V4L2_PRIMER=1 opens CAPTURE through the
+            // primer even when the driver admitted the stream. The iris
+            // driver in SteamOS 0.5.11 admits 8192x4096 streams that declare
+            // a 6-frame DPB (hevc_nvenc's default) and then refuses to start
+            // CAPTURE for them; the one before played them, primed.
+            if !dec.primed
+                && std::env::var("FRAMEPLAYER_V4L2_PRIMER").as_deref() == Ok("1")
+                && codec
+                    .primer(ten_bit)
+                    .is_some_and(|(_, size)| primer_matches(stream_size, size))
+            {
+                dec.primed = true;
+            }
             let mut t = BUF_TYPE_OUTPUT_MPLANE as i32;
             ioctl(&dec.fd, VIDIOC_STREAMON, &mut t).map_err(|e| err("STREAMON output", e))?;
             if dec.primed
