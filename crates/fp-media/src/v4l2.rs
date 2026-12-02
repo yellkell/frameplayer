@@ -680,6 +680,15 @@ mod linux {
         pub frames: u64,
         /// Set when the player closes: waits for the device stop early.
         interrupt: Option<Arc<AtomicBool>>,
+        /// The driver refused to start CAPTURE for this stream (ENOMEM).
+        start_refused: bool,
+        /// Lower the picture buffer the stream declares on its way in (see
+        /// [`crate::hevc_sps`]): the retry after such a refusal.
+        cap_dpb: bool,
+        /// Decoded pictures to hold back and sort by timestamp (0: none),
+        /// set once a declared buffer was lowered, and the ones held.
+        reorder_depth: usize,
+        reorder: Vec<crate::decode::Frame>,
     }
 
     // SAFETY: one thread drives a decoder at a time; the raw pointers are
@@ -796,6 +805,24 @@ mod linux {
             par: *const ff::AVCodecParameters,
             time_base: ff::AVRational,
         ) -> Result<V4l2Decoder> {
+            Self::open_with(par, time_base, false)
+        }
+
+        /// Opens the decoder for a stream it refused to start as it is:
+        /// the picture buffer its SPS declares is lowered on the way in and
+        /// the output put back in order (see [`crate::hevc_sps`]).
+        pub(crate) fn open_capped(
+            par: *const ff::AVCodecParameters,
+            time_base: ff::AVRational,
+        ) -> Result<V4l2Decoder> {
+            Self::open_with(par, time_base, true)
+        }
+
+        fn open_with(
+            par: *const ff::AVCodecParameters,
+            time_base: ff::AVRational,
+            cap_dpb: bool,
+        ) -> Result<V4l2Decoder> {
             // SAFETY: par belongs to an open stream.
             let p = unsafe { &*par };
             let codec = Codec::from_ffmpeg(p.codec_id)
@@ -849,6 +876,10 @@ mod linux {
                 color: (p.color_range, p.color_space, p.color_trc, p.color_primaries),
                 frames: 0,
                 interrupt: None,
+                start_refused: false,
+                cap_dpb: cap_dpb && codec == Codec::Hevc,
+                reorder_depth: 0,
+                reorder: Vec::new(),
             };
             crate::decode::HW_SESSIONS.fetch_add(1, Ordering::Relaxed); // until Drop
             dec.init_bsf(par, time_base)?;
@@ -869,12 +900,17 @@ mod linux {
                 dec.queue_bitstream(primer, 0)?;
             }
             log::info!(
-                "V4L2 decoder {} for {codec:?} {}x{}{}",
+                "V4L2 decoder {} for {codec:?} {}x{}{}{}",
                 dec.device,
                 stream_size.0,
                 stream_size.1,
                 if dec.primed {
                     " (admission workaround: primer)"
+                } else {
+                    ""
+                },
+                if dec.cap_dpb {
+                    " (declared picture buffer lowered)"
                 } else {
                     ""
                 }
@@ -1061,6 +1097,33 @@ mod linux {
             Ok(())
         }
 
+        /// Lowers the picture buffer declared by the parameter sets in an
+        /// Annex B packet, and from then on holds decoded pictures back to
+        /// sort them: the decoder hands them out early.
+        fn lower_declared_dpb(&mut self, pkt: &Packet) -> Result<()> {
+            // SAFETY: our own packet from the filter, made writable before
+            // its `size` bytes are borrowed.
+            let was = unsafe {
+                crate::check(ff::av_packet_make_writable(pkt.as_ptr()), "packet copy")?;
+                let p = &*pkt.as_ptr();
+                let data = std::slice::from_raw_parts_mut(p.data, p.size as usize);
+                crate::hevc_sps::cap_dpb(data, crate::hevc_sps::DPB_CAP_MINUS1)
+            };
+            if let Some(was) = was {
+                let depth = crate::hevc_sps::reorder_depth(was);
+                if depth > self.reorder_depth {
+                    log::info!(
+                        "V4L2: declared picture buffer {} lowered to {}; sorting output over \
+                         {depth} pictures",
+                        was + 1,
+                        crate::hevc_sps::DPB_CAP_MINUS1 + 1
+                    );
+                    self.reorder_depth = depth;
+                }
+            }
+            Ok(())
+        }
+
         /// Moves everything the bitstream filter has ready into `pending`.
         fn drain_bsf(&mut self) -> Result<()> {
             loop {
@@ -1079,6 +1142,9 @@ mod linux {
                 if size <= 0 {
                     // V4L2 would read an empty OUTPUT buffer as a full one.
                     continue;
+                }
+                if self.cap_dpb {
+                    self.lower_declared_dpb(&out)?;
                 }
                 let pts = if pts == ff::AV_NOPTS_VALUE { dts } else { pts };
                 if self.arm_floor {
@@ -1235,7 +1301,10 @@ mod linux {
                 self.queue_capture(i)?;
             }
             let mut t = BUF_TYPE_CAPTURE_MPLANE as i32;
-            ioctl(&self.fd, VIDIOC_STREAMON, &mut t).map_err(|e| err("STREAMON capture", e))?;
+            if let Err(e) = ioctl(&self.fd, VIDIOC_STREAMON, &mut t) {
+                self.start_refused = e.raw_os_error() == Some(libc::ENOMEM);
+                return Err(err("STREAMON capture", e));
+            }
             log::info!(
                 "V4L2 capture {}x{} (visible {}x{}, stride {}) x{} buffers of {} bytes",
                 f.width(),
@@ -1404,9 +1473,71 @@ mod linux {
             Ok(())
         }
 
+        /// The driver refused to start this stream's CAPTURE queue.
+        pub(crate) fn start_refused(&self) -> bool {
+            self.start_refused
+        }
+
+        /// Whether [`V4l2Decoder::open_capped`] is worth a try: an HEVC
+        /// stream the driver refused to start as it is, not yet tried so.
+        pub(crate) fn can_retry_capped(&self) -> bool {
+            self.start_refused && !self.cap_dpb && self.codec == Codec::Hevc
+        }
+
+        pub(crate) fn interrupt_flag(&self) -> Option<Arc<AtomicBool>> {
+            self.interrupt.clone()
+        }
+
+        /// Moves the held picture with the earliest timestamp into `frame`.
+        fn pop_reordered(&mut self, frame: *mut ff::AVFrame) -> bool {
+            // SAFETY: held frames are valid; pts is plain data.
+            let first =
+                (0..self.reorder.len()).min_by_key(|&i| unsafe { (*self.reorder[i].0).pts });
+            let Some(i) = first else {
+                return false;
+            };
+            let held = self.reorder.remove(i);
+            // SAFETY: both are valid frames; the caller's is emptied first.
+            unsafe {
+                ff::av_frame_unref(frame);
+                ff::av_frame_move_ref(frame, held.0);
+            }
+            true
+        }
+
         /// Receives a frame. `Ok(None)`: send more input. `Ok(Some(false))`:
-        /// fully drained after end of stream.
+        /// fully drained after end of stream. After a declared picture
+        /// buffer was lowered the decoder's output is sorted by timestamp
+        /// over a few pictures first.
         pub(crate) fn receive(&mut self, frame: *mut ff::AVFrame) -> Result<Option<bool>> {
+            if self.reorder_depth == 0 && self.reorder.is_empty() {
+                return self.receive_decoded(frame);
+            }
+            loop {
+                if self.reorder.len() > self.reorder_depth {
+                    return Ok(Some(self.pop_reordered(frame)));
+                }
+                match self.receive_decoded(frame)? {
+                    Some(true) => {
+                        let held = crate::decode::Frame::new();
+                        if held.0.is_null() {
+                            return Err(Error::Unsupported(
+                                "V4L2: out of memory for a frame".into(),
+                            ));
+                        }
+                        // SAFETY: both valid; `frame` holds the new picture.
+                        unsafe { ff::av_frame_move_ref(held.0, frame) };
+                        self.reorder.push(held);
+                    }
+                    // Drained: hand out what is held, earliest first.
+                    Some(false) => return Ok(Some(self.pop_reordered(frame))),
+                    None => return Ok(None),
+                }
+            }
+        }
+
+        /// Receives a frame in the order the decoder hands them out.
+        fn receive_decoded(&mut self, frame: *mut ff::AVFrame) -> Result<Option<bool>> {
             let mut idle_since: Option<Instant> = None;
             loop {
                 if self.finished {
@@ -1506,6 +1637,7 @@ mod linux {
         /// already queued still decodes, and its frames are dropped.
         pub(crate) fn flush(&mut self) {
             self.pending.clear();
+            self.reorder.clear();
             // SAFETY: our filter.
             unsafe { ff::av_bsf_flush(self.bsf) };
             self.ts.invalidate();

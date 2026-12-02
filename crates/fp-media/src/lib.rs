@@ -17,6 +17,8 @@ pub mod bench;
 pub mod clock;
 pub(crate) mod decode;
 pub mod frame;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod hevc_sps;
 pub mod info;
 pub(crate) mod input;
 pub(crate) mod io;
