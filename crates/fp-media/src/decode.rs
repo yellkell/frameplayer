@@ -126,13 +126,25 @@ enum Candidate {
 
 /// Decoders to try for a stream: the native V4L2 path, FFmpeg's V4L2
 /// wrapper, dav1d for AV1, then FFmpeg's default software decoder.
-fn candidates(video: bool, codec: ff::AVCodecID, hw: HwDecode, native: bool) -> Vec<Candidate> {
+///
+/// FFmpeg's wrapper is for 8-bit 4:2:0 only (`eight_bit`). It never gave a
+/// right 10-bit picture on the Frame: the old iris driver handed it the low 8
+/// bits of each sample, and the one in SteamOS 0.5.11 (kernel 7.2) refuses
+/// it capture buffers for 8K 10-bit HEVC, then returns a frame whose rows are
+/// too short, and copying that aborted the whole app.
+fn candidates(
+    video: bool,
+    codec: ff::AVCodecID,
+    hw: HwDecode,
+    native: bool,
+    eight_bit: bool,
+) -> Vec<Candidate> {
     let mut c = Vec::new();
     if video && hw == HwDecode::Auto {
         if native && crate::v4l2::Codec::from_ffmpeg(codec).is_some() {
             c.push(Candidate::NativeV4l2);
         }
-        if let Some(n) = v4l2_name(codec) {
+        if eight_bit && let Some(n) = v4l2_name(codec) {
             c.push(Candidate::Named(n, true));
         }
     }
@@ -172,6 +184,37 @@ fn on_all_cpus<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Whether a stream's pixel format is 8-bit 4:2:0 (or not known yet), what
+/// the Frame's hardware decoders hand back as NV12.
+fn eight_bit_420(format: i32) -> bool {
+    [
+        ff::AV_PIX_FMT_NONE,
+        ff::AV_PIX_FMT_YUV420P,
+        ff::AV_PIX_FMT_YUVJ420P,
+    ]
+    .contains(&format)
+}
+
+/// Whether every plane of `frame` has data and rows at least as long as its
+/// format and width need: what `av_frame_copy` asserts (aborting the process)
+/// rather than checks.
+///
+/// # Safety
+/// `frame` must point to a valid `AVFrame`.
+unsafe fn planes_complete(frame: *const ff::AVFrame) -> bool {
+    // SAFETY: the caller passes a valid frame.
+    unsafe {
+        let mut need = [0i32; 4];
+        if ff::av_image_fill_linesizes(need.as_mut_ptr(), (*frame).format, (*frame).width) < 0 {
+            return false;
+        }
+        need.iter().enumerate().all(|(i, &n)| {
+            n == 0
+                || (!(*frame).data[i].is_null() && (*frame).linesize[i].unsigned_abs() >= n as u32)
+        })
+    }
+}
+
 /// Replaces a frame that references a hardware decoder's buffer with a copy
 /// in ordinary memory, giving the buffer straight back to the decoder.
 /// FFmpeg's V4L2 decoders hand out their CAPTURE buffers themselves, and the
@@ -187,6 +230,14 @@ fn copy_out(frame: &mut Frame) -> Result<()> {
         let src = frame.0;
         if (*src).format == ff::AV_PIX_FMT_DRM_PRIME {
             return Ok(()); // descriptors, not pixels (never requested)
+        }
+        if !planes_complete(src) {
+            return Err(Error::Unsupported(format!(
+                "hardware decoder returned an incomplete frame (format {}, {}x{})",
+                (*src).format,
+                (*src).width,
+                (*src).height
+            )));
         }
         let mut dst = ff::av_frame_alloc();
         if dst.is_null() {
@@ -277,10 +328,12 @@ impl Decoder {
         native: bool,
     ) -> Result<Decoder> {
         // SAFETY: par is valid for the call.
-        let (codec_id, kind) = unsafe { ((*par).codec_id, (*par).codec_type) };
+        let (codec_id, kind, format) =
+            unsafe { ((*par).codec_id, (*par).codec_type, (*par).format) };
         let mut last_err = Error::Unsupported(format!("no decoder for codec id {codec_id}"));
         let mut hardware_error = None;
-        for cand in candidates(kind == ff::AVMEDIA_TYPE_VIDEO, codec_id, hw, native) {
+        let video = kind == ff::AVMEDIA_TYPE_VIDEO;
+        for cand in candidates(video, codec_id, hw, native, eight_bit_420(format)) {
             let hardware = matches!(cand, Candidate::NativeV4l2 | Candidate::Named(_, true));
             let r = match cand {
                 Candidate::NativeV4l2 => Self::open_native(par, time_base, hw),
@@ -666,30 +719,46 @@ mod tests {
         use Candidate::*;
         let hevc = ff::AV_CODEC_ID_HEVC;
         assert_eq!(
-            candidates(true, hevc, HwDecode::Auto, true),
+            candidates(true, hevc, HwDecode::Auto, true, true),
             vec![NativeV4l2, Named(c"hevc_v4l2m2m", true), Default]
         );
         // After the native decoder fails (or with it disabled).
         assert_eq!(
-            candidates(true, hevc, HwDecode::Auto, false),
+            candidates(true, hevc, HwDecode::Auto, false, true),
             vec![Named(c"hevc_v4l2m2m", true), Default]
         );
         assert_eq!(
-            candidates(true, ff::AV_CODEC_ID_H264, HwDecode::Auto, true)[0],
+            candidates(true, ff::AV_CODEC_ID_H264, HwDecode::Auto, true, true)[0],
             NativeV4l2
         );
-        assert_eq!(candidates(true, hevc, HwDecode::Off, true), vec![Default]);
+        assert_eq!(
+            candidates(true, hevc, HwDecode::Off, true, true),
+            vec![Default]
+        );
+        // 10-bit skips FFmpeg's V4L2 wrapper (its frames crashed the copy);
+        // the native decoder decides for itself.
+        assert_eq!(
+            candidates(true, hevc, HwDecode::Auto, true, false),
+            vec![NativeV4l2, Default]
+        );
+        assert_eq!(
+            candidates(true, hevc, HwDecode::Auto, false, false),
+            vec![Default]
+        );
+        assert!(eight_bit_420(ff::AV_PIX_FMT_YUV420P));
+        assert!(eight_bit_420(ff::AV_PIX_FMT_NONE));
+        assert!(!eight_bit_420(ff::AV_PIX_FMT_YUV420P10LE));
         // Codecs the native decoder does not handle go to FFmpeg directly.
         assert_eq!(
-            candidates(true, ff::AV_CODEC_ID_VP9, HwDecode::Auto, true),
+            candidates(true, ff::AV_CODEC_ID_VP9, HwDecode::Auto, true, true),
             vec![Named(c"vp9_v4l2m2m", true), Default]
         );
         assert_eq!(
-            candidates(true, ff::AV_CODEC_ID_AV1, HwDecode::Auto, true),
+            candidates(true, ff::AV_CODEC_ID_AV1, HwDecode::Auto, true, true),
             vec![Named(c"libdav1d", false), Default]
         );
         assert_eq!(
-            candidates(false, ff::AV_CODEC_ID_AAC, HwDecode::Auto, true),
+            candidates(false, ff::AV_CODEC_ID_AAC, HwDecode::Auto, true, true),
             vec![Default]
         );
     }
@@ -727,6 +796,31 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(hardware_sessions(), 0);
+    }
+
+    #[test]
+    fn incomplete_hardware_frames_are_refused_not_copied() {
+        // SAFETY: frames allocated and freed here.
+        unsafe {
+            let f = ff::av_frame_alloc();
+            (*f).format = ff::AV_PIX_FMT_P010LE;
+            (*f).width = 256;
+            (*f).height = 128;
+            assert_eq!(ff::av_frame_get_buffer(f, 0), 0);
+            assert!(planes_complete(f));
+            // What the V4L2 wrapper handed back: rows shorter than the width.
+            let full = (*f).linesize[0];
+            (*f).linesize[0] = 256;
+            assert!(!planes_complete(f));
+            (*f).linesize[0] = full;
+            let uv = (*f).data[1];
+            (*f).data[1] = std::ptr::null_mut();
+            assert!(!planes_complete(f));
+            (*f).data[1] = uv;
+            (*f).linesize[1] = 0;
+            let mut frame = Frame(f); // frees it
+            assert!(copy_out(&mut frame).is_err(), "refused instead of aborting");
+        }
     }
 
     #[test]
