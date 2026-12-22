@@ -125,7 +125,8 @@ enum Candidate {
 }
 
 /// Decoders to try for a stream: the native V4L2 path, FFmpeg's V4L2
-/// wrapper, dav1d for AV1, then FFmpeg's default software decoder.
+/// wrapper (it has none for AV1), dav1d for AV1, then FFmpeg's default
+/// software decoder.
 ///
 /// FFmpeg's wrapper is for 8-bit 4:2:0 only (`eight_bit`). It never gave a
 /// right 10-bit picture on the Frame: the old iris driver handed it the low 8
@@ -314,7 +315,7 @@ impl Drop for Decoder {
 
 impl Decoder {
     /// Opens a decoder for `stream`. Video tries the hardware decoders first
-    /// when `hw` allows, and AV1 uses dav1d in software.
+    /// when `hw` allows; AV1 uses dav1d in software.
     pub(crate) fn open(stream: *mut ff::AVStream, hw: HwDecode) -> Result<Decoder> {
         // SAFETY: stream belongs to an open input.
         let (par, time_base) = unsafe { ((*stream).codecpar, (*stream).time_base) };
@@ -810,6 +811,11 @@ mod tests {
         );
         assert_eq!(
             candidates(true, ff::AV_CODEC_ID_AV1, HwDecode::Auto, true, true),
+            vec![NativeV4l2, Named(c"libdav1d", false), Default]
+        );
+        // Refused by the driver, or a SteamOS without hardware AV1.
+        assert_eq!(
+            candidates(true, ff::AV_CODEC_ID_AV1, HwDecode::Auto, false, true),
             vec![Named(c"libdav1d", false), Default]
         );
         assert_eq!(

@@ -1,4 +1,5 @@
-//! Native V4L2 stateful (memory-to-memory) video decoder for H.264 and HEVC.
+//! Native V4L2 stateful (memory-to-memory) video decoder for H.264, HEVC and
+//! AV1.
 //!
 //! FFmpeg's `*_v4l2m2m` wrappers cannot open large streams on the Steam
 //! Frame: the qcom iris driver's admission check (`check_core_mbps_mbpf`)
@@ -48,6 +49,9 @@ pub(crate) const MIN_DECLARED_HEIGHT: u32 = 512;
 pub(crate) enum Codec {
     H264,
     Hevc,
+    /// Offered by the iris driver since SteamOS 0.5.11 (kernel 7.2). Before
+    /// that no device lists it, and dav1d decodes in software.
+    Av1,
 }
 
 impl Codec {
@@ -55,6 +59,7 @@ impl Codec {
         match id {
             fp_ffmpeg_sys::AV_CODEC_ID_H264 => Some(Codec::H264),
             fp_ffmpeg_sys::AV_CODEC_ID_HEVC => Some(Codec::Hevc),
+            fp_ffmpeg_sys::AV_CODEC_ID_AV1 => Some(Codec::Av1),
             _ => None,
         }
     }
@@ -63,15 +68,19 @@ impl Codec {
         match self {
             Codec::H264 => fourcc(b"H264"),
             Codec::Hevc => fourcc(b"HEVC"),
+            Codec::Av1 => fourcc(b"AV01"),
         }
     }
 
     /// The bitstream filter turning MP4/MKV length-prefixed NAL units into
-    /// the Annex B byte stream V4L2 decoders take.
-    pub(crate) fn annexb_filter(self) -> &'static std::ffi::CStr {
+    /// the Annex B byte stream V4L2 decoders take. AV1 has none: its packets
+    /// are OBUs already, and only get their temporal delimiter back
+    /// ([`starts_with_temporal_delimiter`]).
+    pub(crate) fn annexb_filter(self) -> Option<&'static std::ffi::CStr> {
         match self {
-            Codec::H264 => c"h264_mp4toannexb",
-            Codec::Hevc => c"hevc_mp4toannexb",
+            Codec::H264 => Some(c"h264_mp4toannexb"),
+            Codec::Hevc => Some(c"hevc_mp4toannexb"),
+            Codec::Av1 => None,
         }
     }
 
@@ -82,7 +91,7 @@ impl Codec {
     /// -pix_fmt yuv420p -c:v libx265 -profile:v main -x265-params info=0 -f hevc`.
     pub(crate) fn primer(self) -> Option<(&'static [u8], (u32, u32))> {
         match self {
-            Codec::H264 => None,
+            Codec::H264 | Codec::Av1 => None,
             Codec::Hevc => Some((
                 include_bytes!("../assets/primer_8192x4080.hevc"),
                 (8192, 4080),
@@ -93,6 +102,16 @@ impl Codec {
 
 pub(crate) const fn fourcc(c: &[u8; 4]) -> u32 {
     (c[0] as u32) | ((c[1] as u32) << 8) | ((c[2] as u32) << 16) | ((c[3] as u32) << 24)
+}
+
+/// The OBU each AV1 temporal unit starts with (type 2, with an empty size
+/// field), which MP4 and MKV leave out and a decoder needs.
+pub(crate) const TEMPORAL_DELIMITER: [u8; 2] = [0x12, 0x00];
+
+/// Whether an AV1 packet still has its temporal delimiter (one from a
+/// transport stream does).
+pub(crate) fn starts_with_temporal_delimiter(data: &[u8]) -> bool {
+    data.starts_with(&TEMPORAL_DELIMITER)
 }
 
 /// 16x16 macroblocks in a frame, as the driver's admission check counts them.
@@ -580,6 +599,32 @@ mod linux {
         Error::Unsupported(format!("V4L2 {what}: {e}"))
     }
 
+    /// An AV1 temporal unit as the decoder takes it: a copy of `pkt` with
+    /// [`TEMPORAL_DELIMITER`] in front, or `pkt` itself when it has one.
+    fn with_temporal_delimiter(pkt: Packet) -> Result<Packet> {
+        // SAFETY: a valid packet from the filter, holding `size` (> 0) bytes
+        // at `data`; borrowed only while `pkt` is.
+        let data = unsafe {
+            let p = &*pkt.as_ptr();
+            std::slice::from_raw_parts(p.data, p.size as usize)
+        };
+        if starts_with_temporal_delimiter(data) {
+            return Ok(pkt);
+        }
+        let out = Packet::new();
+        let size = data.len() + TEMPORAL_DELIMITER.len();
+        // SAFETY: the new packet is allocated for `size` bytes before both
+        // parts are copied into it.
+        unsafe {
+            crate::check(ff::av_new_packet(out.as_ptr(), size as i32), "packet alloc")?;
+            let dst = std::slice::from_raw_parts_mut((*out.as_ptr()).data, size);
+            let (delimiter, unit) = dst.split_at_mut(TEMPORAL_DELIMITER.len());
+            delimiter.copy_from_slice(&TEMPORAL_DELIMITER);
+            unit.copy_from_slice(data);
+        }
+        Ok(out)
+    }
+
     fn fourcc_str(f: u32) -> String {
         f.to_le_bytes().iter().map(|&b| b as char).collect()
     }
@@ -925,13 +970,17 @@ mod linux {
         ) -> Result<()> {
             // SAFETY: standard bitstream filter setup on our own context.
             unsafe {
-                let f = ff::av_bsf_get_by_name(self.codec.annexb_filter().as_ptr());
-                if f.is_null() {
-                    return Err(Error::Unsupported(
-                        "Annex B bitstream filter missing".into(),
-                    ));
+                if let Some(name) = self.codec.annexb_filter() {
+                    let f = ff::av_bsf_get_by_name(name.as_ptr());
+                    if f.is_null() {
+                        return Err(Error::Unsupported(
+                            "Annex B bitstream filter missing".into(),
+                        ));
+                    }
+                    crate::check(ff::av_bsf_alloc(f, &mut self.bsf), "bsf alloc")?;
+                } else {
+                    crate::check(ff::av_bsf_get_null_filter(&mut self.bsf), "bsf alloc")?;
                 }
-                crate::check(ff::av_bsf_alloc(f, &mut self.bsf), "bsf alloc")?;
                 crate::check(
                     ff::avcodec_parameters_copy((*self.bsf).par_in, par),
                     "bsf parameters",
@@ -1146,6 +1195,11 @@ mod linux {
                 if self.cap_dpb {
                     self.lower_declared_dpb(&out)?;
                 }
+                let out = if self.codec == Codec::Av1 {
+                    with_temporal_delimiter(out)?
+                } else {
+                    out
+                };
                 let pts = if pts == ff::AV_NOPTS_VALUE { dts } else { pts };
                 if self.arm_floor {
                     self.arm_floor = false;
@@ -1775,6 +1829,7 @@ mod tests {
         assert!(!primer_matches((7680, 4096), primer));
         assert!(!primer_matches((8192, 8192), primer));
         assert!(Codec::H264.primer().is_none());
+        assert!(Codec::Av1.primer().is_none());
     }
 
     #[test]
@@ -1816,6 +1871,18 @@ mod tests {
             t.insert(i, 1);
         }
         assert!(t.map.len() <= TIMESTAMPS_KEPT);
+    }
+
+    #[test]
+    fn av1_goes_in_as_obus() {
+        let av1 = Codec::from_ffmpeg(fp_ffmpeg_sys::AV_CODEC_ID_AV1).unwrap();
+        assert_eq!(av1, Codec::Av1);
+        assert_eq!(av1.fourcc(), fourcc(b"AV01"));
+        assert!(av1.annexb_filter().is_none());
+        // A sequence header first, as in MP4 and MKV: delimiter missing.
+        assert!(!starts_with_temporal_delimiter(&[0x0a, 0x0b, 0x00]));
+        assert!(starts_with_temporal_delimiter(&[0x12, 0x00, 0x0a, 0x0b]));
+        assert!(!starts_with_temporal_delimiter(&[]));
     }
 
     #[test]

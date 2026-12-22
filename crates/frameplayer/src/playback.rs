@@ -602,7 +602,9 @@ fn falling_behind(stalls: u64, dropped: u64, shown: u64) -> bool {
 
 /// Whether the Frame's hardware decoder takes this stream.
 fn has_hardware_decoder(v: &StreamInfo) -> bool {
-    matches!(v.codec.as_str(), "hevc" | "h264" | "vp9") && v.bit_depth <= 8 && v.chroma() == "4:2:0"
+    matches!(v.codec.as_str(), "hevc" | "h264" | "vp9" | "av1")
+        && v.bit_depth <= 8
+        && v.chroma() == "4:2:0"
 }
 
 /// Why a software-decoded video stutters, and what plays smoothly instead.
@@ -758,8 +760,10 @@ mod tests {
             n.contains("10-bit HEVC") && n.contains("8-bit 4:2:0 H.265"),
             "{n}"
         );
-        let n = slow_decode_notice(&stream("av1", 8), true, None);
-        assert!(n.contains("for AV1,"), "{n}");
+        // AV1 decodes in hardware too, but not at 10 bits.
+        assert!(has_hardware_decoder(&stream("av1", 8)));
+        let n = slow_decode_notice(&stream("av1", 10), true, None);
+        assert!(n.contains("for 10-bit AV1,"), "{n}");
         let busy = "V4L2 REQBUFS: Cannot allocate memory (os error 12)";
         let n = slow_decode_notice(&stream("hevc", 8), true, Some(busy));
         assert!(n.contains("busy"), "{n}");

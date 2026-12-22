@@ -144,12 +144,13 @@ MP3, DTS, TrueHD, PCM (Blu-ray and DVD LPCM too), and spatial (ambisonic)
 audio that follows your head.
 Subtitles: SRT, ASS/SSA, WebVTT, and embedded text or picture subtitles.
 
-### Videos that stutter: 10-bit HEVC and AV1
+### Videos that stutter: 10-bit video
 
-The Frame's hardware decoder plays 8-bit 4:2:0 H.264 and HEVC (H.265), up
-to 8K. 10-bit HEVC, 4:2:2 or 4:4:4 colour and AV1 have no hardware path on
-the Frame, so they decode on the CPU, which can't keep up with VR
-resolutions: they stutter or stop to buffer, and the control bar says why
+The Frame's hardware decoder plays 8-bit 4:2:0 H.264, HEVC (H.265) and AV1,
+up to 8K (AV1 needs SteamOS 0.5.11 or later). 10-bit video and 4:2:2 or
+4:4:4 colour have no hardware path in FramePlayer, so they decode on the
+CPU, which can't keep up with VR resolutions: they stutter or stop to
+buffer, and the control bar says why
 ("No hardware decoding for 10-bit HEVC", "… for 4:2:2 HEVC"). Convert them
 to 8-bit 4:2:0 HEVC once on a PC and they play smoothly.
 
